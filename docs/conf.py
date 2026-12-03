@@ -7,8 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 project = "ENDFview"
-author = "ENDFview contributors"
-copyright = "2026, ENDFview contributors"
+author = "Aurora Jahan"
+copyright = "2026, Aurora Jahan"
 
 extensions = [
     "myst_parser",

@@ -171,3 +171,9 @@ or SVG. The save button in the plot toolbar does the same and offers more format
 | `docs/` | documentation and screenshots |
 | `ENDFtk-issues.md` | problems found in ENDFtk |
 | `requirements.txt` | Python packages needed besides ENDFtk |
+| `LICENSE` | BSD 3-clause license |
+
+## License
+
+ENDFview is released under the [BSD 3-clause license](LICENSE), the same kind of license
+as ENDFtk. It uses, but does not include, ENDFtk, which has its own license.
