@@ -13,11 +13,12 @@ from matplotlib.figure import Figure
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
-    QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QPushButton, QVBoxLayout, QWidget,
 )
 
-from codegen import plot_code
+from ace import ace_energy_unit, to_ev
+from codegen import NO_CONVERSION, Conversion, PlotSeries, plot_code
 from introspection import ArrayNode
 
 SCALES = ("linear", "log", "symlog")
@@ -25,12 +26,15 @@ STYLES = ("Lines", "Markers", "Lines + markers", "Steps (histogram)")
 
 # sibling arrays preferred as the x axis when a y series is chosen
 X_NAME_PATTERN = re.compile(r"energ|^x$|^e$|cosine|^mu$", re.IGNORECASE)
+ENERGY_NAME_PATTERN = re.compile(r"energ", re.IGNORECASE)
 
 
-def series_label(node: ArrayNode) -> str:
-    """Path of an array in its section or ACE table, with that origin on a second line."""
+def series_label(node: ArrayNode, unit: str | None = None) -> str:
+    """Path of an array in its section or ACE table (and its unit, when known), with that
+    origin on a second line."""
     origin = node.origin
-    return node.relative_path() + (f"\n({origin})" if origin else "")
+    return (node.relative_path() + (f" [{unit}]" if unit else "")
+            + (f"\n({origin})" if origin else ""))
 
 
 def automatic_x(node: ArrayNode) -> ArrayNode | None:
@@ -38,15 +42,6 @@ def automatic_x(node: ArrayNode) -> ArrayNode | None:
     preferred = [sibling for sibling in node.siblings()
                  if any(X_NAME_PATTERN.search(name) for name in sibling.names)]
     return preferred[0] if preferred else None
-
-
-def _axis_label(nodes: list[ArrayNode | None]) -> str:
-    """Label of an axis shared by several series: the full label if they agree, else
-    the paths of the arrays."""
-    labels = list(dict.fromkeys(series_label(node) if node else "index" for node in nodes))
-    if len(labels) == 1:
-        return labels[0]
-    return ", ".join(dict.fromkeys(node.relative_path() if node else "index" for node in nodes))
 
 
 @dataclass
@@ -80,6 +75,11 @@ class PlotPanel(QWidget):
         self.style = QComboBox()
         self.style.addItems(STYLES)
         self.style.currentTextChanged.connect(lambda _text: self.redraw())
+        self.ace_in_ev = QCheckBox("ACE energies in eV")
+        self.ace_in_ev.setToolTip("ACE tables give energies in MeV, ENDF files in eV. When "
+                                  "checked, the energies of ACE series are converted to eV "
+                                  "(× 10⁶) so they can be compared with ENDF data.")
+        self.ace_in_ev.toggled.connect(lambda _checked: self.redraw())
         self.clear_x_button = QPushButton("Clear X")
         self.clear_x_button.setToolTip("Plot the selected series against the index of y")
         self.clear_x_button.clicked.connect(self.clear_x)
@@ -105,6 +105,7 @@ class PlotPanel(QWidget):
                             ("style", self.style)):
             options.addWidget(QLabel(text))
             options.addWidget(combo)
+        options.addWidget(self.ace_in_ev)
         options.addStretch()
         options.addWidget(self.code_button)
         controls = QGridLayout()
@@ -200,30 +201,66 @@ class PlotPanel(QWidget):
         shown = [series for series in self._series if series.valid]
         if not shown:
             return None
-        return plot_code([(series.x, series.y, series_label(series.y).replace("\n", " "))
+        return plot_code([PlotSeries(series.x, series.y,
+                                     self._label(series.y).replace("\n", " "),
+                                     self._conversion(series.x) if series.x is not None
+                                     else NO_CONVERSION,
+                                     self._conversion(series.y))
                           for series in shown],
                          self.x_scale.currentText(), self.y_scale.currentText(),
                          self.style.currentText(), *self._axis_labels(shown))
 
+    # units -----------------------------------------------------------------
+
+    def _unit(self, node: ArrayNode) -> str | None:
+        """Unit of an array of ACE energies as plotted; None for other arrays."""
+        unit = ace_energy_unit(node)
+        if unit is not None and self.ace_in_ev.isChecked():
+            return unit.replace("MeV", "eV")
+        return unit
+
+    def _conversion(self, node: ArrayNode) -> Conversion:
+        unit = ace_energy_unit(node)
+        if unit is None or not self.ace_in_ev.isChecked():
+            return NO_CONVERSION
+        factor, offset = to_ev(unit)
+        return Conversion(factor, offset, f"ACE energies: {unit} → {unit.replace('MeV', 'eV')}")
+
+    def _values(self, node: ArrayNode) -> np.ndarray:
+        conversion = self._conversion(node)
+        return node.values.astype(float) * conversion.factor + conversion.offset
+
+    def _label(self, node: ArrayNode) -> str:
+        return series_label(node, self._unit(node))
+
     # drawing ---------------------------------------------------------------
 
-    @staticmethod
-    def _axis_labels(shown: list[Series]) -> tuple[str, str]:
-        if len(shown) == 1:
-            series = shown[0]
-            return (series_label(series.x) if series.x is not None else "index",
-                    series_label(series.y))
-        return (_axis_label([series.x for series in shown]),
-                _axis_label([series.y for series in shown]))
+    def _path(self, node: ArrayNode | None) -> str:
+        if node is None:
+            return "index"
+        unit = self._unit(node)
+        return node.relative_path() + (f" [{unit}]" if unit else "")
+
+    def _axis_label(self, nodes: list[ArrayNode | None]) -> str:
+        """Label of an axis shared by several series: the full label if they agree, else
+        the paths of the arrays."""
+        labels = list(dict.fromkeys(self._label(node) if node else "index" for node in nodes))
+        if len(labels) == 1:
+            return labels[0]
+        return ", ".join(dict.fromkeys(self._path(node) for node in nodes))
+
+    def _axis_labels(self, shown: list[Series]) -> tuple[str, str]:
+        return (self._axis_label([series.x for series in shown]),
+                self._axis_label([series.y for series in shown]))
 
     def _color(self, index: int) -> str:
         return self._colors[index % len(self._colors)]
 
     def _describe(self, series: Series) -> str:
-        y = series_label(series.y).replace("\n", "  ")
+        y = self._label(series.y).replace("\n", "  ")
         if series.x is None:
             return f"{y}  [{series.y.values.size}]   vs   index"
-        x = series_label(series.x).replace("\n", "  ")
+        x = self._label(series.x).replace("\n", "  ")
         text = f"{y}  [{series.y.values.size}]   vs   {x}" + ("  (auto)" if series.x_automatic
                                                              else "")
         if not series.valid:
@@ -252,6 +289,19 @@ class PlotPanel(QWidget):
         self.swap_button.setEnabled(current is not None and current.x is not None)
         self.remove_button.setEnabled(current is not None)
         self.clear_button.setEnabled(bool(self._series) or self._pending_x is not None)
+        self.ace_in_ev.setEnabled(any(
+            ace_energy_unit(node) is not None
+            for series in self._series for node in (series.x, series.y) if node is not None))
+
+    @staticmethod
+    def _mixes_ace_and_endf_energies(shown: list[Series]) -> bool:
+        """Whether some series have ACE energies and others energies from ENDF files."""
+        nodes = [node for series in shown for node in (series.x, series.y) if node is not None]
+        ace = any(ace_energy_unit(node) is not None for node in nodes)
+        other = any(ace_energy_unit(node) is None
+                    and any(ENERGY_NAME_PATTERN.search(name) for name in node.names)
+                    for node in nodes)
+        return ace and other
 
     def redraw(self, select: int | None = None) -> None:
         self._fill_list(select)
@@ -275,10 +325,10 @@ class PlotPanel(QWidget):
         style = self.style.currentText()
         hidden = 0
         for index, series in shown:
-            y = series.y.values.astype(float)
-            x = (series.x.values.astype(float) if series.x is not None
+            y = self._values(series.y)
+            x = (self._values(series.x) if series.x is not None
                  else np.arange(y.size, dtype=float))
-            label = series_label(series.y).replace("\n", " ")
+            label = self._label(series.y).replace("\n", " ")
             if style == "Steps (histogram)":
                 axes.step(x, y, where="post", color=self._color(index), label=label)
             else:
@@ -302,5 +352,9 @@ class PlotPanel(QWidget):
         if len(shown) < len(self._series):
             messages.append(f"{len(self._series) - len(shown)} series not drawn: x and y differ "
                             "in length")
+        if not self.ace_in_ev.isChecked() and self._mixes_ace_and_endf_energies(
+                [series for _, series in shown]):
+            messages.append("ACE energies are in MeV and ENDF energies in eV: check “ACE "
+                            "energies in eV” to compare them")
         self.status_message.emit("; ".join(messages))
         self.canvas.draw_idle()

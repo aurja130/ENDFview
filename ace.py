@@ -10,6 +10,7 @@ ACEtk is optional: without it ACE files cannot be opened, everything else works.
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,12 @@ REACTION_SEQUENCES = {
 
 # the text tab shows at most this many XSS values
 TEXT_VALUE_LIMIT = 200_000
+
+# ACE energies are in MeV, ENDF energies in eV
+EV_PER_MEV = 1e6
+_ENERGY_NAME = re.compile(r"energ", re.IGNORECASE)
+# blocks that store ln(E) instead of E (the photoatomic ESZG block)
+LOGARITHMIC_ENERGIES = frozenset({"ACEtk.photoatomic.PrincipalCrossSectionBlock"})
 
 
 def ace_identifier(path: Path) -> str | None:
@@ -256,3 +263,18 @@ def ace_text(owner: Node) -> str:
     if len(values) > TEXT_VALUE_LIMIT:
         text += f"\n… {len(values) - TEXT_VALUE_LIMIT} more values not shown"
     return text
+
+
+def ace_energy_unit(node: Node) -> str | None:
+    """The unit ("MeV" or "ln MeV") of an array of ACE energies; None for anything else."""
+    if not isinstance(node, ArrayNode) or not isinstance(node.root_node(), AceFileNode):
+        return None
+    if not any(_ENERGY_NAME.search(name) for name in node.names or (node.label,)):
+        return None
+    owner = type(getattr(node.parent, "value", None))
+    return "ln MeV" if f"{owner.__module__}.{owner.__name__}" in LOGARITHMIC_ENERGIES else "MeV"
+
+
+def to_ev(unit: str) -> tuple[float, float]:
+    """(factor, offset) turning values in ``unit`` (MeV or ln MeV) into eV (or ln eV)."""
+    return (1.0, math.log(EV_PER_MEV)) if unit == "ln MeV" else (EV_PER_MEV, 0.0)

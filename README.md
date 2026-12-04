@@ -108,7 +108,8 @@ of a table (ESZ, MTR, SIG, AND, DLW, …) are browsed like ENDF sections; the el
 per-reaction blocks are labelled with their MT number (e.g. `SIG · cross_section_block`
 → `data` → `[3]  MT18`). The cross section of a reaction starts at `energy_index` of
 the main energy grid; ENDFview adds those energies next to it as `energies (ESZ grid)`,
-so the cross section is plotted against energy. ACE energies are in MeV.
+so the cross section is plotted against energy. ACE energies are in MeV; in the Plot tab,
+"ACE energies in eV" converts them for comparison with ENDF data.
 
 ACEtk does not check index arguments in its usual (release) build: an index out of range
 reads past the data or crashes. ENDFview therefore calls an ACEtk method only for indices
@@ -123,7 +124,9 @@ of different reactions, materials, temperatures or files (ENDF and ACE) can be c
 on one plot, with a legend. When a y array is chosen, an array of the same length next to
 it is used as x, preferring energy grids; otherwise the index is used. Plot as Y and
 Plot as X change the series selected in the series list. Clear X, Swap x ↔ y, Remove
-series and Clear plot edit the series. Each axis can be linear, log or symlog, and the
+series and Clear plot edit the series. ACE energies are in MeV and ENDF energies in eV;
+check "ACE energies in eV" to convert the energies of ACE series (× 10⁶) so both line up.
+Each axis can be linear, log or symlog, and the
 data can be drawn as lines, markers or steps (for histogram data). The toolbar provides
 zoom, pan and a cursor readout.
 

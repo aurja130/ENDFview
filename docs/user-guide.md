@@ -158,8 +158,7 @@ uses them as x.
 ![The SIG block of an ACE table](images/ace.png)
 
 ACE energies are in MeV, ENDF energies in eV. When ACE and ENDF data are
-plotted together, keep this in mind (or use the generated code and scale one of
-them).
+plotted together, check "ACE energies in eV" in the Plot tab (see below).
 
 ## Plotting arrays
 
@@ -175,6 +174,13 @@ chosen automatically is marked "(auto)". Plot as X sets x of the selected
 series (or of the next series, before any y is chosen); it can come from a
 different section as long as it has the same length as y. A series whose x and
 y differ in length is marked ⚠ in the list and not drawn.
+
+ACE tables give energies in MeV, ENDF files in eV. Energy arrays of ACE series
+are labelled with their unit (`[MeV]`); checking "ACE energies in eV" converts
+them to eV (× 10⁶) for the plot and its generated code, so ACE and ENDF cross
+sections line up. The photoatomic main energy grid, which ACE stores as
+ln(E), becomes ln(E in eV). While the box is unchecked and ACE and ENDF
+energies are plotted together, the status bar points this out.
 
 | Button | Effect |
 |---|---|

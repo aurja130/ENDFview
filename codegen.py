@@ -16,7 +16,8 @@ import inspect
 import keyword
 import re
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -220,24 +221,52 @@ def _plot_call(style: str, x: str, y: str, label: str | None) -> str:
     return f'axes.plot({x}, {y}, "{PLOT_FORMATS[style]}", markersize=3{legend})'
 
 
-def plot_code(series: list[tuple[ArrayNode | None, ArrayNode, str]], x_scale: str,
-              y_scale: str, style: str, x_label: str, y_label: str) -> str:
-    """Code extracting every (x, y, legend label) series and drawing them on one plot.
+class Conversion(NamedTuple):
+    """values * factor + offset, e.g. ACE energies from MeV to eV; ``note`` says which."""
 
-    A series without x is drawn against the index of y.
-    """
+    factor: float = 1.0
+    offset: float = 0.0
+    note: str = ""
+
+
+NO_CONVERSION = Conversion()
+
+
+@dataclass
+class PlotSeries:
+    """One series of the Plot tab; a series without x is drawn against the index of y."""
+
+    x: ArrayNode | None
+    y: ArrayNode
+    label: str
+    x_conversion: Conversion = NO_CONVERSION
+    y_conversion: Conversion = NO_CONVERSION
+
+
+def _array_code(script: Script, node: ArrayNode, conversion: Conversion) -> str:
+    code = f"np.array({script.reach(node)}[:], dtype=float)"
+    if conversion.factor != 1.0:
+        code = f"{conversion.factor:g} * {code}"
+    if conversion.offset:
+        code += f" + {conversion.offset!r}"
+    return code + (f"  # {conversion.note}" if conversion.note else "")
+
+
+def plot_code(series: list[PlotSeries], x_scale: str, y_scale: str, style: str,
+              x_label: str, y_label: str) -> str:
+    """Code extracting every series and drawing them on one plot."""
     script = Script()
     script.require("import matplotlib.pyplot as plt")
     script.require("import numpy as np")
     calls: list[str] = []
-    for x, y, label in series:
+    for line in series:
         y_name, x_name = script.name("y"), script.name("x")
-        script.add(f"{y_name} = np.array({script.reach(y)}[:], dtype=float)")
-        if x is None:
+        script.add(f"{y_name} = {_array_code(script, line.y, line.y_conversion)}")
+        if line.x is None:
             script.add(f"{x_name} = np.arange({y_name}.size, dtype=float)")
         else:
-            script.add(f"{x_name} = np.array({script.reach(x)}[:], dtype=float)")
-        calls.append(_plot_call(style, x_name, y_name, label if len(series) > 1 else None))
+            script.add(f"{x_name} = {_array_code(script, line.x, line.x_conversion)}")
+        calls.append(_plot_call(style, x_name, y_name, line.label if len(series) > 1 else None))
     script.add("")
     script.add('figure, axes = plt.subplots(layout="constrained")', *calls)
     script.add(f'axes.set_xscale("{x_scale}")',

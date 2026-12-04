@@ -125,7 +125,12 @@ axes.plot(x_2, y_2, "-", markersize=3, label='principal_cross_section_block.tota
 axes.legend()
 ```
 
-(ACE energies are in MeV; multiply `x_2` by 1e6 to compare with ENDF in eV.)
+ACE energies are in MeV. With "ACE energies in eV" checked in the Plot tab the
+generated code converts them:
+
+```python
+x_2 = 1e+06 * np.array(table.principal_cross_section_block.energies[:], dtype=float)  # ACE energies: MeV → eV
+```
 
 ## Covariance matrices
 
