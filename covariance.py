@@ -199,6 +199,13 @@ def assemble(components: list[Any], list_expression: str, axis_label: str = "ene
                             code=code, helpers=SUM_HELPERS)
 
 
+def group_quantity(section: Any) -> str:
+    """What the group matrices of a GENDF/ERRORR MF33 or MF34 section hold."""
+    if type(section).__module__ == "ENDFtk.MF34":
+        return "relative covariance" if section.IRELCO == 1 else "absolute covariance"
+    return "covariance (relative or absolute per ERRORR)"
+
+
 def group_matrix(values: Any, group_edges: np.ndarray | None, quantity: str, expression: str,
                  edges_code: str | None) -> CovarianceMatrix:
     """A GENDF/ERRORR group matrix; energies come from the material's group structure."""
@@ -339,13 +346,13 @@ def covariance_entries(value: Any, title: str, expression: str, keepalive: Any =
     elif name == "LegendreBlock":
         add_components(f"{title} L={value.L} × L1={value.L1}", "data", "incident energy (eV)")
     elif name == "GSection" and module == "ENDFtk.MF33":
+        quantity = group_quantity(value)
         for mt1 in value.secondary_reactions.to_list():
             add(f"MT{value.MT} × MT{mt1}",
-                lambda mt1=mt1: group_matrix(value.covariance(mt1), group_edges,
-                                             "covariance (relative or absolute per ERRORR)",
+                lambda mt1=mt1: group_matrix(value.covariance(mt1), group_edges, quantity,
                                              f"{expression}.covariance({mt1})", group_edges_code))
     elif name == "GSection" and module == "ENDFtk.MF34":
-        quantity = "relative covariance" if value.IRELCO == 1 else "absolute covariance"
+        quantity = group_quantity(value)
         add(f"MT{value.MT} L={value.L} × L1={value.L1}",
             lambda: group_matrix(value.angular_covariance, group_edges, quantity,
                                  f"{expression}.angular_covariance", group_edges_code))

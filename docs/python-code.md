@@ -34,14 +34,37 @@ variable. Keep the parsed section, and the tape, in variables for as long as
 you use anything taken from them.
 
 For a method such as the GENDF `cross_section`, the arguments are written as
-variables so they are easy to change:
+variables so they are easy to change; the comment gives the valid values:
 
 ```python
 mf3_mt18 = tape.MAT(9228).MF(3).MT(18).parse()
 
-moment = 0  # int
-dilution = 0  # int
+moment = 0  # int: 0 … 1
+dilution = 0  # int: 0 … 2
 value = mf3_mt18.cross_section(moment, dilution)
+```
+
+A method result that something is taken from is stored in a variable too,
+because, like a parsed section, it does not keep alive what is taken from it:
+
+```python
+mf6_mt16 = tape.MAT(9437).MF(6).MT(16).parse()
+reaction_product = mf6_mt16.reaction_product(1)
+
+value = reaction_product.distribution.distributions[0].coefficients
+```
+
+Written as `mf6_mt16.reaction_product(1).distribution.distributions[0].coefficients`,
+the coefficients read freed memory.
+
+ACE data is reached from the table in the same way, with ACEtk:
+
+```python
+import ACEtk
+
+table = ACEtk.ContinuousEnergyTable.from_file('/path/to/tape80')
+
+value = table.cross_section_block.data[17].cross_sections
 ```
 
 ## Extracting arrays
@@ -80,6 +103,29 @@ axes.set_ylabel('cross_sections\n(MAT9437 MF3 MT18)')
 axes.grid(True, which="both", alpha=0.3)
 plt.show()
 ```
+
+With several series, each gets its own `x` and `y` arrays and a legend entry.
+For example ENDF/B-VIII.1 U-235 fission next to the total cross section of an
+ACE table:
+
+```python
+tape = ENDFtk.tree.Tape.from_file('/path/to/n-092_U_235.endf')
+mf3_mt18 = tape.MAT(9228).MF(3).MT(18).parse()
+table = ACEtk.ContinuousEnergyTable.from_file('/path/to/tape80')
+
+y = np.array(mf3_mt18.cross_sections[:], dtype=float)
+x = np.array(mf3_mt18.energies[:], dtype=float)
+y_2 = np.array(table.principal_cross_section_block.total[:], dtype=float)
+x_2 = np.array(table.principal_cross_section_block.energies[:], dtype=float)
+
+figure, axes = plt.subplots(layout="constrained")
+axes.plot(x, y, "-", markersize=3, label='cross_sections (MAT9228 MF3 MT18)')
+axes.plot(x_2, y_2, "-", markersize=3, label='principal_cross_section_block.total (92235.10c)')
+...
+axes.legend()
+```
+
+(ACE energies are in MeV; multiply `x_2` by 1e6 to compare with ENDF in eV.)
 
 ## Covariance matrices
 

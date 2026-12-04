@@ -47,6 +47,39 @@ so this is easy to hit and hard to diagnose. pybind11's `keep_alive` /
 `return_value_policy::reference_internal` on the properties and range types
 returning references into the parent would prevent it.
 
+Method results behave the same way. With the Pu-239 file above,
+
+```python
+section = tape.MAT(9437).MF(6).MT(16).parse()
+coefficients = section.reaction_product(1).distribution.distributions[0].coefficients
+print(coefficients[1])                 # [3.06e-315] (garbage; correct is [2.0])
+```
+
+while `product = section.reaction_product(1)` followed by
+`product.distribution.distributions[0].coefficients` is correct. ENDFview
+binds method results to a variable before taking anything from them.
+
+### GENDF MF33 `NGN` is not initialised when a section has no matrices
+
+ERRORR writes MF33 sections without any covariance matrix (for example MT805
+and MT830 of the NJOY course U-235 tape, `NSMT` = 0). For these sections
+`NGN`/`number_groups` returns an arbitrary value: 0 in a fresh process,
+-2052142256 after other sections had been parsed. In
+`src/ENDFtk/gsection/33g.hpp`, `readRecords` declares `int ngn;` and only
+assigns it inside the loop over the matrices.
+
+### GENDF MF6 `matrix()` contains values read past the records
+
+For the GROUPR MF6 sections of the NJOY course U-235 tape (module 7, exercise
+2c), `matrix(moment, dilution)` returned different values for the same
+arguments in 258 of 279 matrices, depending on what had been parsed before;
+the differing elements are denormal numbers or values such as 8477.378 (row
+456, columns from 418 on for MT80). In `src/ENDFtk/gsection/6g.hpp`
+(standard MF6 matrix), the loop over the outgoing groups runs from `IG2LO` up
+to the incident group, while a record only holds `NG2 - 1` outgoing groups,
+so `record.list()` is read past its end. The loop should stop after `NG2 - 1`
+groups.
+
 ### `fission_width_degrees_freedom` returns the gamma width degrees of freedom
 
 `python/src/section/2/151/UnresolvedEnergyIndependentLValue.python.cpp`,
@@ -62,6 +95,16 @@ lines 154-157:
 The lambda calls `gammaWidthDegreesFreedom()` instead of
 `fissionWidthDegreesFreedom()`, and the docstring is copied from the gamma
 property.
+
+### ACEtk: index arguments are not checked in release builds
+
+Not ENDFtk, but the same family: ACEtk documents for its index arguments that
+an out-of-range index raises an exception "(debug mode only)". In the usual
+release build the check is compiled out (`#ifndef NDEBUG`), so
+`table.cross_section_block.cross_section_data(0)` raised `std::bad_alloc` and
+`cross_section_data(10**6)` crashed Python with a segmentation fault for the
+NJOY course U-235 table. ENDFview only calls ACEtk methods with indices from
+the ranges in `ace_indices.py`.
 
 ## Error reporting
 

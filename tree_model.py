@@ -9,26 +9,26 @@ from PySide6.QtGui import QBrush, QColor
 
 import numpy as np
 
-from introspection import ErrorNode, MethodNode, Node, TapeNode
+from introspection import ErrorNode, MethodNode, Node, RootNode
 
 # a string, so the alias is never evaluated (annotations are not evaluated either)
 Index: TypeAlias = "QModelIndex | QPersistentModelIndex"
 
 
 class EndfTreeModel(QAbstractItemModel):
-    """Tapes at the top level; children are created when a node is expanded."""
+    """Opened files at the top level; children are created when a node is expanded."""
 
     COLUMNS = ("Name", "Value", "Type")
 
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
-        self._tapes: list[TapeNode] = []
+        self._roots: list[RootNode] = []
 
-    def add_tape(self, tape: TapeNode) -> QModelIndex:
-        row = len(self._tapes)
-        tape.row = row
+    def add_root(self, root: RootNode) -> QModelIndex:
+        row = len(self._roots)
+        root.row = row
         self.beginInsertRows(QModelIndex(), row, row)
-        self._tapes.append(tape)
+        self._roots.append(root)
         self.endInsertRows()
         return self.index(row, 0)
 
@@ -38,7 +38,7 @@ class EndfTreeModel(QAbstractItemModel):
     def _children(self, parent: Index) -> list[Node]:
         node = self.node(parent)
         if node is None:
-            return list(self._tapes)
+            return list(self._roots)
         return node.children or []
 
     # structure -------------------------------------------------------------
@@ -65,7 +65,7 @@ class EndfTreeModel(QAbstractItemModel):
 
     def hasChildren(self, parent: Index = QModelIndex()) -> bool:
         node = self.node(parent)
-        return bool(self._tapes) if node is None else node.has_children
+        return bool(self._roots) if node is None else node.has_children
 
     def canFetchMore(self, parent: Index) -> bool:
         node = self.node(parent)
@@ -84,13 +84,22 @@ class EndfTreeModel(QAbstractItemModel):
         self.endInsertRows()
 
     def call_method(self, index: Index, arguments: tuple[Any, ...]) -> QModelIndex:
-        """Call the method at ``index`` and append the result as its child."""
+        """Call the method at ``index`` and append the result as its child (or return the
+        existing child for the same arguments)."""
         node = self.node(index)
-        assert isinstance(node, MethodNode) and node.children is not None
+        assert isinstance(node, MethodNode)
+        parent = self.createIndex(node.row, 0, node)
+        if node.children is None:
+            self.fetchMore(parent)
+        assert node.children is not None
+        label = node.call_label(arguments)
+        for child in node.children:
+            if child.label == label:
+                return self.createIndex(child.row, 0, child)
         result = node.call(arguments)
         row = len(node.children)
         result.row = row
-        self.beginInsertRows(self.createIndex(node.row, 0, node), row, row)
+        self.beginInsertRows(parent, row, row)
         node.children.append(result)
         self.endInsertRows()
         return self.createIndex(row, 0, result)

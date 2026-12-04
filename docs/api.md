@@ -1,12 +1,26 @@
 # API reference
 
-Generated from the docstrings of the ENDFview modules. The first four modules
+Generated from the docstrings of the ENDFview modules. The first six modules
 do not use Qt and can be used from plain Python.
 
 ## introspection
 
 ```{eval-rst}
 .. automodule:: introspection
+   :members:
+```
+
+## ace
+
+```{eval-rst}
+.. automodule:: ace
+   :members:
+```
+
+## ace_indices
+
+```{eval-rst}
+.. automodule:: ace_indices
    :members:
 ```
 

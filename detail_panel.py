@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from codegen import access_code
-from introspection import ArrayNode, ErrorNode, MethodNode, Node, ScalarNode
+from introspection import ArrayNode, ErrorNode, MethodNode, Node, ScalarNode, describe_values
 
 INDEX_LIMIT = 2**31 - 1
 
@@ -30,6 +30,7 @@ def _monospace_text(maximum_height: int | None = None) -> QPlainTextEdit:
 class DetailPanel(QWidget):
     plot_x_requested = Signal(object)
     plot_y_requested = Signal(object)
+    plot_add_requested = Signal(object)
     call_requested = Signal(object, tuple)
     covariance_requested = Signal(object)
 
@@ -37,6 +38,7 @@ class DetailPanel(QWidget):
         super().__init__(parent)
         self._node: Node | None = None
         self._argument_editors: list[tuple[type, QWidget]] = []
+        self._method: MethodNode | None = None
 
         self.title = QLabel()
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -60,13 +62,18 @@ class DetailPanel(QWidget):
 
         plot_x = QPushButton("Plot as X")
         plot_y = QPushButton("Plot as Y")
+        plot_add = QPushButton("Add to plot")
+        plot_y.setToolTip("Plot this array as y of the selected series (replacing it)")
+        plot_add.setToolTip("Overlay this array as a new series")
         plot_x.clicked.connect(lambda: self.plot_x_requested.emit(self._node))
         plot_y.clicked.connect(lambda: self.plot_y_requested.emit(self._node))
+        plot_add.clicked.connect(lambda: self.plot_add_requested.emit(self._node))
         self.plot_buttons = QWidget()
         plot_row = QHBoxLayout(self.plot_buttons)
         plot_row.setContentsMargins(0, 0, 0, 0)
         plot_row.addWidget(plot_x)
         plot_row.addWidget(plot_y)
+        plot_row.addWidget(plot_add)
         plot_row.addStretch()
 
         self.covariance_button = QPushButton("Plot covariance")
@@ -142,32 +149,40 @@ class DetailPanel(QWidget):
         while self.call_form.rowCount():
             self.call_form.removeRow(0)  # deletes the old editors and the call button
         self._argument_editors = []
+        self._method = node
         self.call_box.setVisible(node is not None)
         if node is None:
             return
-        self.call_button = QPushButton("Call")
-        self.call_button.clicked.connect(self._emit_call)
-        if not node.is_callable:
-            self.call_form.addRow(QLabel("Arguments of this type cannot be entered here."))
+        if node.call_problem is not None:
+            problem = QLabel(node.call_problem)
+            problem.setWordWrap(True)
+            self.call_form.addRow(problem)
             return
-        for parameter in node.parameters:
-            editor = self._editor(parameter.python_type, node.parameter_limit(parameter.name),
-                                  node.parameter_choices(parameter.name))
+        previous: tuple[Any, ...] = ()
+        for position, parameter in enumerate(node.parameters):
+            values = node.argument_values(position, previous)
+            editor = self._editor(parameter.python_type, values)
+            self._configure(editor, values)
             self._argument_editors.append((parameter.python_type, editor))
             self.call_form.addRow(f"{parameter.name} ({parameter.type})", editor)
+            self._connect_change(editor, position)
+            previous += (self._value(parameter.python_type, editor),)
+        self.call_button = QPushButton("Call")
+        self.call_button.clicked.connect(self._emit_call)
         self.call_form.addRow(self.call_button)
+        if node.combinations:
+            hint = QLabel(f"Expanding this item calls the method for all "
+                          f"{len(node.combinations)} valid argument combinations.")
+            hint.setWordWrap(True)
+            self.call_form.addRow(hint)
 
     @staticmethod
-    def _editor(python_type: Any, limit: int | None, choices: list[Any] | None) -> QWidget:
-        if choices is not None:
-            combo = QComboBox()
-            combo.addItems([str(choice) for choice in choices])
-            return combo
+    def _editor(python_type: Any, values: range | list[Any] | None) -> QWidget:
+        if isinstance(values, list):
+            return QComboBox()
         if python_type is int:
             spin = QSpinBox()
-            spin.setRange(0 if limit else -INDEX_LIMIT, (limit - 1) if limit else INDEX_LIMIT)
-            if limit:
-                spin.setToolTip(f"0 … {limit - 1}")
+            spin.setRange(-INDEX_LIMIT, INDEX_LIMIT)
             return spin
         if python_type is float:
             double = QDoubleSpinBox()
@@ -178,15 +193,53 @@ class DetailPanel(QWidget):
             return QCheckBox()
         return QLineEdit()
 
+    @staticmethod
+    def _configure(editor: QWidget, values: range | list[Any] | None) -> None:
+        """Limit ``editor`` to ``values`` (None: anything of the right type)."""
+        if values is None:
+            return
+        editor.setEnabled(len(values) > 0)
+        editor.setToolTip(f"valid values: {describe_values(values)}")
+        if isinstance(editor, QComboBox):
+            editor.blockSignals(True)
+            editor.clear()
+            for value in values:
+                editor.addItem(str(value), value)
+            editor.blockSignals(False)
+        elif isinstance(editor, QSpinBox) and isinstance(values, range) and len(values):
+            editor.setRange(values.start, values.stop - 1)
+
+    def _connect_change(self, editor: QWidget, position: int) -> None:
+        if isinstance(editor, QComboBox):
+            editor.currentIndexChanged.connect(lambda _index: self._update_after(position))
+        elif isinstance(editor, (QSpinBox, QDoubleSpinBox)):
+            editor.valueChanged.connect(lambda _value: self._update_after(position))
+
+    def _update_after(self, position: int) -> None:
+        """Update the ranges of arguments that depend on argument ``position``."""
+        node = self._method
+        if node is None:
+            return
+        arguments = self._arguments()
+        for later in range(position + 1, len(self._argument_editors)):
+            self._configure(self._argument_editors[later][1],
+                            node.argument_values(later, tuple(arguments[:later])))
+            arguments = self._arguments()
+        self.call_button.setEnabled(node.argument_problem(tuple(arguments)) is None)
+
+    @staticmethod
+    def _value(python_type: Any, editor: QWidget) -> Any:
+        if isinstance(editor, QComboBox):
+            return editor.currentData()
+        if isinstance(editor, (QSpinBox, QDoubleSpinBox)):
+            return python_type(editor.value())
+        if isinstance(editor, QCheckBox):
+            return editor.isChecked()
+        assert isinstance(editor, QLineEdit)
+        return editor.text()
+
+    def _arguments(self) -> list[Any]:
+        return [self._value(python_type, editor) for python_type, editor in self._argument_editors]
+
     def _emit_call(self) -> None:
-        arguments: list[Any] = []
-        for python_type, editor in self._argument_editors:
-            if isinstance(editor, (QSpinBox, QDoubleSpinBox)):
-                arguments.append(python_type(editor.value()))
-            elif isinstance(editor, QComboBox):
-                arguments.append(python_type(editor.currentText()))
-            elif isinstance(editor, QCheckBox):
-                arguments.append(editor.isChecked())
-            elif isinstance(editor, QLineEdit):
-                arguments.append(editor.text())
-        self.call_requested.emit(self._node, tuple(arguments))
+        self.call_requested.emit(self._node, tuple(self._arguments()))

@@ -1,7 +1,8 @@
 """Python code that reproduces what ENDFview shows.
 
-The generated scripts use only ENDFtk, numpy and matplotlib (plus the source of
-the covariance_math functions they need), so they run outside ENDFview.
+The generated scripts use only ENDFtk or ACEtk, numpy and matplotlib (plus the
+source of the covariance_math and ace functions they need), so they run outside
+ENDFview.
 
 ENDFtk objects taken from a parsed section do not keep the section alive, so a
 chained expression such as ``tape.MAT(9437).MF(33).MT(18).parse().reactions[0]``
@@ -19,18 +20,21 @@ from typing import Any
 
 import numpy as np
 
+from ace import AceFileNode, AceTableNode, ace_header_text, xss_text
 from introspection import (
-    ArrayNode, FileNode, MethodNode, Node, SectionNode, SequenceNode, TapeNode, normalize,
+    ArrayNode, FileNode, MatrixNode, MethodNode, Node, RootNode, SectionNode, SequenceNode,
+    describe_values, normalize,
 )
 
 DEFAULT_ARGUMENTS = {"int": "0", "float": "0.0", "bool": "False", "str": "''"}
+LIBRARY_IMPORTS = ("import ENDFtk", "import ACEtk")
 
 
 class Script:
     """A script under construction: imports, helper functions, setup and body."""
 
     def __init__(self) -> None:
-        self._imports: list[str] = ["import ENDFtk"]
+        self._imports: list[str] = []
         self._helpers: list[str] = []
         self._setup: list[str] = []
         self._body: list[str] = []
@@ -70,24 +74,37 @@ class Script:
             self._bound[expression] = variable
         return self._bound[expression]
 
-    def tape(self, tape: TapeNode) -> str:
-        return self.bind(tape.opener, "tape")
+    def root(self, root: RootNode) -> str:
+        """Variable holding the opened file (``tape``, ``table``)."""
+        self.require(f"import {root.opener.split('.')[0]}")
+        return self.bind(root.opener, root.variable)
+
+    def _from_root(self, node: Node) -> str:
+        root = node.root_node()
+        return self.root(root) + node.expression()[len(root.expression()):]
 
     def section(self, section: SectionNode) -> str:
         """Variable holding the parsed section."""
-        expression = self.tape(section.tape_node()) + section.expression()[len("tape"):]
-        return self.bind(expression + ".parse()",
+        return self.bind(self._from_root(section) + ".parse()",
                          f"mf{section.section.MF}_mt{section.section.MT}")
 
     def reach(self, node: Node) -> str:
-        """Expression for ``node``, through a variable for its parsed section."""
+        """Expression for ``node``, through variables for its parsed section and for any
+        method result it is taken from."""
         expression = node.expression()
+        result = node.parent
+        while result is not None and not isinstance(result.parent, MethodNode):
+            result = result.parent
+        if result is not None and expression.startswith(result.expression()):
+            assert isinstance(result.parent, MethodNode)  # what is taken from it
+            variable = self.bind(self.reach(result), result.parent.name)
+            return variable + expression[len(result.expression()):]
         section = node.section_node()
         if section is not None and node is not section:
             prefix = section.expression() + ".parse()"
             if expression.startswith(prefix):
                 return self.section(section) + expression[len(prefix):]
-        return self.tape(node.tape_node()) + expression[len("tape"):]
+        return self._from_root(node)
 
     def helper(self, function: Callable[..., Any]) -> None:
         source = inspect.getsource(function).rstrip()
@@ -98,7 +115,9 @@ class Script:
         self._body.extend(lines)
 
     def text(self) -> str:
-        blocks = ["\n".join(self._imports), *self._helpers]
+        # the ENDFtk/ACEtk import first, then the others in the order they were required
+        imports = sorted(self._imports, key=lambda line: line not in LIBRARY_IMPORTS)
+        blocks = ["\n".join(imports), *self._helpers]
         code = "\n\n\n".join(blocks)
         tail = [part for part in ("\n".join(self._setup), "\n".join(self._body)) if part]
         separator = "\n\n\n" if self._helpers else "\n\n"
@@ -111,16 +130,24 @@ class Script:
 def access_code(node: Node) -> str:
     """Code that reaches ``node``; parsed sections are bound to a variable."""
     script = Script()
-    if isinstance(node, TapeNode):
-        script.tape(node)
+    if isinstance(node, RootNode):
+        script.root(node)
     elif isinstance(node, SectionNode):
         script.section(node)
     elif isinstance(node, MethodNode):
         owner = script.reach(node)
-        for parameter in node.parameters:
-            choices = node.parameter_choices(parameter.name)
-            default = repr(choices[0]) if choices else DEFAULT_ARGUMENTS.get(parameter.type, "None")
-            script.add(f"{parameter.name} = {default}  # {parameter.type}")
+        previous: tuple[Any, ...] = ()
+        for position, parameter in enumerate(node.parameters):
+            values = node.argument_values(position, previous)
+            if values:
+                previous += (values[0],)
+                script.add(f"{parameter.name} = {values[0]!r}  # {parameter.type}: "
+                           f"{describe_values(values)}")
+            else:
+                note = " (no valid value in this item)" if values is not None else ""
+                script.add(f"{parameter.name} = "
+                           f"{DEFAULT_ARGUMENTS.get(parameter.type, 'None')}  # {parameter.type}"
+                           + note)
         arguments = ", ".join(parameter.name for parameter in node.parameters)
         script.add(f"value = {owner}.{node.name}({arguments})")
     else:
@@ -147,6 +174,11 @@ def values_code(node: Node) -> str | None:
             script.add(f"table = np.column_stack([{', '.join(names)}])",
                        f'np.savetxt("values.txt", table, header="{" ".join(names)}")')
         return script.text()
+    if isinstance(node, MatrixNode):
+        variable = script.name(node.names[-1] if node.names else "matrix")
+        script.add(f"{variable} = np.array([row[:] for row in {script.reach(node)}], dtype=float)",
+                   f'np.savetxt("values.txt", {variable})')
+        return script.text()
     if isinstance(node, SequenceNode) and node.sequence.items and all(
             isinstance(normalize(item), np.ndarray) for item in node.sequence.items):
         variable = script.name(node.names[-1] if node.names else "arrays")
@@ -157,14 +189,21 @@ def values_code(node: Node) -> str | None:
     return None
 
 
-# --- ENDF text tab ----------------------------------------------------------------
+# --- Text tab -------------------------------------------------------------------------
 
 
 def text_code(owner: Node) -> str:
-    """Code printing the ENDF records of a file or section."""
-    assert isinstance(owner, (FileNode, SectionNode))
+    """Code printing the ENDF records of a file or section, or the text of an ACE table
+    or block (see ace.text_owner)."""
     script = Script()
-    script.add(f"print({script.reach(owner)}.content)")
+    if isinstance(owner, (FileNode, SectionNode)):
+        script.add(f"print({script.reach(owner)}.content)")
+    elif isinstance(owner, (AceFileNode, AceTableNode)):
+        script.helper(ace_header_text)
+        script.add(f"print(ace_header_text({script.reach(owner)}))")
+    else:
+        script.helper(xss_text)
+        script.add(f"print(xss_text({script.reach(owner)}.xss_array))")
     return script.text()
 
 
@@ -174,28 +213,41 @@ def text_code(owner: Node) -> str:
 PLOT_FORMATS = {"Lines": "-", "Markers": "o", "Lines + markers": "-o"}
 
 
-def plot_code(x: ArrayNode | None, y: ArrayNode, x_scale: str, y_scale: str, style: str,
-              x_label: str, y_label: str) -> str:
+def _plot_call(style: str, x: str, y: str, label: str | None) -> str:
+    legend = f", label={label!r}" if label is not None else ""
+    if style == "Steps (histogram)":
+        return f'axes.step({x}, {y}, where="post"{legend})'
+    return f'axes.plot({x}, {y}, "{PLOT_FORMATS[style]}", markersize=3{legend})'
+
+
+def plot_code(series: list[tuple[ArrayNode | None, ArrayNode, str]], x_scale: str,
+              y_scale: str, style: str, x_label: str, y_label: str) -> str:
+    """Code extracting every (x, y, legend label) series and drawing them on one plot.
+
+    A series without x is drawn against the index of y.
+    """
     script = Script()
     script.require("import matplotlib.pyplot as plt")
     script.require("import numpy as np")
-    script.add(f"y = np.array({script.reach(y)}[:], dtype=float)")
-    if x is None:
-        script.add("x = np.arange(y.size, dtype=float)")
-    else:
-        script.add(f"x = np.array({script.reach(x)}[:], dtype=float)")
+    calls: list[str] = []
+    for x, y, label in series:
+        y_name, x_name = script.name("y"), script.name("x")
+        script.add(f"{y_name} = np.array({script.reach(y)}[:], dtype=float)")
+        if x is None:
+            script.add(f"{x_name} = np.arange({y_name}.size, dtype=float)")
+        else:
+            script.add(f"{x_name} = np.array({script.reach(x)}[:], dtype=float)")
+        calls.append(_plot_call(style, x_name, y_name, label if len(series) > 1 else None))
     script.add("")
-    script.add('figure, axes = plt.subplots(layout="constrained")')
-    if style == "Steps (histogram)":
-        script.add('axes.step(x, y, where="post")')
-    else:
-        script.add(f'axes.plot(x, y, "{PLOT_FORMATS[style]}", markersize=3)')
+    script.add('figure, axes = plt.subplots(layout="constrained")', *calls)
     script.add(f'axes.set_xscale("{x_scale}")',
                f'axes.set_yscale("{y_scale}")',
                f"axes.set_xlabel({x_label!r})",
                f"axes.set_ylabel({y_label!r})",
-               'axes.grid(True, which="both", alpha=0.3)',
-               "plt.show()")
+               'axes.grid(True, which="both", alpha=0.3)')
+    if len(series) > 1:
+        script.add("axes.legend()")
+    script.add("plt.show()")
     return script.text()
 
 

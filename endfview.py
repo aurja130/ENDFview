@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""ENDFview: see what an ENDF tape contains, plot its arrays and its covariances.
+"""ENDFview: see what an ENDF tape or ACE file contains, plot its arrays and covariances.
 
 Usage:
-    python endfview.py [--gendf] [FILE ...]
+    python endfview.py [--gendf | --ace] [FILE ...]
 
 Every field of every parsed section is discovered from the ENDFtk Python
-bindings, so the tree shows exactly what ENDFtk exposes, together with its
-documentation and the Python expression that reaches it. Covariance data
-(MF31-35, MF40 and GENDF MF33/34) can be shown as covariance, correlation and
-standard-deviation plots.
+bindings (ACEtk for ACE files), so the tree shows exactly what the library
+exposes, together with its documentation and the Python expression that reaches
+it. Covariance data (MF31-35, MF40 and GENDF MF33/34) can be shown as
+covariance, correlation and standard-deviation plots.
 
-Requires the ENDFtk Python bindings on the Python path, PySide6 and matplotlib.
-Files ending in .gendf/.gend are opened as GENDF unless --gendf says otherwise.
+Requires the ENDFtk Python bindings on the Python path, PySide6 and matplotlib;
+ACE files also need ACEtk. Files are opened as ACE when their first line is an
+ACE header and as GENDF when they end in .gendf/.gend, unless --gendf or --ace
+says otherwise.
 """
 
 from __future__ import annotations
@@ -30,14 +32,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ace import AceFileNode, ace_identifier, ace_text, text_owner
 from code_dialog import show_code
 from codegen import Script, access_code, text_code, values_code
-from covariance import covariance_entries
+from covariance import CovarianceEntry, covariance_entries, group_matrix, group_quantity
 from covariance_panel import CovariancePanel
 from detail_panel import DetailPanel
 from introspection import (
-    ArrayNode, EndftkError, FileNode, MaterialNode, MethodNode, Node, ObjectNode, SectionNode,
-    SequenceNode, TapeNode, call_endftk, normalize,
+    ArrayNode, EndftkError, FileNode, MaterialNode, MatrixNode, MethodNode, Node, ObjectNode,
+    RootNode, SectionNode, SequenceNode, TapeNode, call_endftk, normalize,
 )
 from plot_panel import PlotPanel
 from tree_model import ArrayTableModel, EndfTreeModel
@@ -46,6 +49,7 @@ import numpy as np
 
 GENDF_SUFFIXES = {".gendf", ".gend"}
 COVARIANCE_FILES = frozenset({31, 32, 33, 34, 35, 40})
+GROUP_COVARIANCE_FILES = frozenset({33, 34})  # GENDF/ERRORR files holding group matrices
 
 
 def _with_code_button(widget: QWidget, tooltip: str, on_click: Any) -> QWidget:
@@ -86,6 +90,7 @@ class MainWindow(QMainWindow):
         self.details = DetailPanel()
         self.details.plot_x_requested.connect(self.plot_as_x)
         self.details.plot_y_requested.connect(self.plot_as_y)
+        self.details.plot_add_requested.connect(self.add_to_plot)
         self.details.call_requested.connect(self._call_method)
         self.details.covariance_requested.connect(self.show_covariance)
         self._group_structures: dict[int, np.ndarray | None] = {}
@@ -112,7 +117,7 @@ class MainWindow(QMainWindow):
         self.values_tab = _with_code_button(
             self.values, "Python code that extracts these arrays", self.show_tab_code)
         self.text_tab = _with_code_button(
-            self.endf_text, "Python code that prints these ENDF records", self.show_tab_code)
+            self.endf_text, "Python code that prints this text", self.show_tab_code)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.details, "Details")
         self.tabs.addTab(self.values_tab, "Values")
@@ -132,9 +137,11 @@ class MainWindow(QMainWindow):
     def _build_menu(self) -> None:
         menu = self.menuBar().addMenu("&File")
         open_endf = QAction("&Open ENDF…", self, shortcut=QKeySequence.StandardKey.Open)
-        open_endf.triggered.connect(lambda: self._open_dialog(gendf=False))
+        open_endf.triggered.connect(lambda: self._open_dialog("endf"))
         open_gendf = QAction("Open &GENDF…", self)
-        open_gendf.triggered.connect(lambda: self._open_dialog(gendf=True))
+        open_gendf.triggered.connect(lambda: self._open_dialog("gendf"))
+        open_ace = QAction("Open &ACE…", self)
+        open_ace.triggered.connect(lambda: self._open_dialog("ace"))
         export = QAction("&Export plot…", self, shortcut=QKeySequence("Ctrl+E"))
         export.setToolTip("Save the figure of the Plot or Covariance tab as an image")
         export.triggered.connect(self.export_plot)
@@ -143,7 +150,7 @@ class MainWindow(QMainWindow):
         code.triggered.connect(self.show_tab_code)
         quit_action = QAction("&Quit", self, shortcut=QKeySequence.StandardKey.Quit)
         quit_action.triggered.connect(self.close)
-        menu.addActions([open_endf, open_gendf])
+        menu.addActions([open_endf, open_gendf, open_ace])
         menu.addSeparator()
         menu.addActions([export, code])
         menu.addSeparator()
@@ -176,27 +183,34 @@ class MainWindow(QMainWindow):
 
     # opening files -----------------------------------------------------------
 
-    def _open_dialog(self, gendf: bool) -> None:
+    def _open_dialog(self, kind: str) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Open GENDF file" if gendf else "Open ENDF file", "",
-            "All files (*);;ENDF (*.endf *.pendf *.txt *.dat);;GENDF (*.gendf *.gend)")
+            self, f"Open {kind.upper()} file", "",
+            "All files (*);;ENDF (*.endf *.pendf *.txt *.dat);;GENDF (*.gendf *.gend);;"
+            "ACE (*.ace *c *t)")
         for path in paths:
-            self.open_file(Path(path), gendf)
+            self.open_file(Path(path), kind)
 
-    def open_file(self, path: Path, gendf: bool | None = None) -> None:
-        if gendf is None:
-            gendf = path.suffix.lower() in GENDF_SUFFIXES
+    def open_file(self, path: Path, kind: str | None = None) -> None:
+        """Open ``path`` as "endf", "gendf" or "ace"; None: decide from its first line and
+        its suffix."""
+        if kind is None:
+            if ace_identifier(path) is not None:
+                kind = "ace"
+            else:
+                kind = "gendf" if path.suffix.lower() in GENDF_SUFFIXES else "endf"
         start = time.perf_counter()
         try:
-            tape = TapeNode(path, gendf)
+            root: RootNode = AceFileNode(path) if kind == "ace" else TapeNode(path, kind == "gendf")
         except (EndftkError, OSError) as error:
             QMessageBox.warning(self, "ENDFview", f"Could not read {path}:\n\n{error}")
             return
-        index = self.model.add_tape(tape)
+        index = self.model.add_root(root)
         self.tree.expand(index)
         self.tree.setCurrentIndex(index)
+        action = "Read" if kind == "ace" else "Indexed"
         self.statusBar().showMessage(
-            f"Indexed {path.name} in {time.perf_counter() - start:.2f} s")
+            f"{action} {path.name} in {time.perf_counter() - start:.2f} s")
 
     # selection -----------------------------------------------------------------
 
@@ -208,37 +222,55 @@ class MainWindow(QMainWindow):
         if has_covariance and self.tabs.currentWidget() is self.covariance:
             self.show_covariance(node, switch_tab=False)
         self._show_values(node)
-        self._show_endf_text(node)
+        self._show_text(node)
 
     def _show_values(self, node: Node | None) -> None:
         columns: list[tuple[str, np.ndarray]] = []
         if isinstance(node, ArrayNode):
             columns = [(node.label, node.values)]
             columns += [(sibling.label, sibling.values) for sibling in node.siblings()]
+        elif isinstance(node, MatrixNode):
+            columns = [(f"[{index}]", column) for index, column in enumerate(node.values.T)]
         elif isinstance(node, SequenceNode):
             arrays = [normalize(item) for item in node.sequence.items]
             if arrays and all(isinstance(array, np.ndarray) for array in arrays):
                 columns = [(f"[{index}]", array) for index, array in enumerate(arrays)]
         self.values_model.set_columns(columns)
 
-    def _show_endf_text(self, node: Node | None) -> None:
-        owner: Node | None = node.section_node() if node is not None else None
-        if owner is None and isinstance(node, FileNode):
-            owner = node
-        if owner is self._shown_text_owner:
+    def _show_text(self, node: Node | None) -> None:
+        """ENDF records of the selected section or file, or the text of an ACE table/block."""
+        ace = node is not None and isinstance(node.root_node(), AceFileNode)
+        owner: Node | None
+        if ace:
+            owner = text_owner(node)
+        else:
+            owner = node.section_node() if node is not None else None
+            if owner is None and isinstance(node, FileNode):
+                owner = node
+        self.tabs.setTabText(self.tabs.indexOf(self.text_tab), "ACE text" if ace else "ENDF text")
+        if owner is not None and owner is self._shown_text_owner:
             return
         self._shown_text_owner = owner
         if owner is None:
-            self.endf_text.setPlainText("Select a file or section to see its ENDF records.")
+            self.endf_text.setPlainText(
+                "Select a table or one of its blocks to see its ACE text." if ace
+                else "Select a file or section to see its ENDF records.")
+        elif ace:
+            self.endf_text.setPlainText(ace_text(owner))
         elif isinstance(owner, FileNode):
             self.endf_text.setPlainText(owner.file.content)
         else:
+            assert isinstance(owner, SectionNode)
             self.endf_text.setPlainText(owner.section.content)
 
     # covariances ---------------------------------------------------------------
 
     @staticmethod
     def _has_covariance(node: Node | None) -> bool:
+        if isinstance(node, MatrixNode):  # GENDF/ERRORR group matrix, e.g. covariance(mt)
+            root, section = node.root_node(), node.section_node()
+            return (isinstance(root, TapeNode) and root.gendf and section is not None
+                    and section.section.MF in GROUP_COVARIANCE_FILES)
         if not isinstance(node, (SectionNode, ObjectNode, SequenceNode)):
             return False
         section = node.section_node()
@@ -249,7 +281,8 @@ class MainWindow(QMainWindow):
         material = node
         while material is not None and not isinstance(material, MaterialNode):
             material = material.parent
-        if material is None or not material.tape_node().gendf:
+        root = material.root_node() if material is not None else None
+        if material is None or not isinstance(root, TapeNode) or not root.gendf:
             return None, None
         key = id(material)
         if key not in self._group_structures:
@@ -271,10 +304,16 @@ class MainWindow(QMainWindow):
         material, group_edges = self._group_structure(node)
         edges_code = None
         if material is not None and group_edges is not None:
-            header = script.bind(
-                script.tape(material.tape_node()) + material.expression()[len("tape"):]
-                + ".MF(1).MT(451).parse()", "mf1_mt451")
+            header = script.bind(script.reach(material) + ".MF(1).MT(451).parse()", "mf1_mt451")
             edges_code = f"np.array({header}.neutron_structure.to_list())"
+        entries: list[CovarianceEntry] = []
+        if isinstance(node, MatrixNode):  # a GENDF group matrix, e.g. covariance(18)
+            expression = script.reach(node)
+            quantity = group_quantity(section.parsed)
+            entries.append(CovarianceEntry(
+                f"{title} {node.relative_path()}",
+                lambda: group_matrix(node.values, group_edges, quantity, expression, edges_code),
+                node))
         roots: list[tuple[str, Any, str]] = []
         if isinstance(node, SectionNode):
             parsed = node.parsed
@@ -293,7 +332,6 @@ class MainWindow(QMainWindow):
                 expression += ".to_list()"
             roots += [(f"{title} #{index}", item, f"{expression}[{index}]")
                       for index, item in enumerate(node.sequence.items)]
-        entries = []
         for root_title, root, expression in roots:
             entries += covariance_entries(root, root_title, expression, group_edges=group_edges,
                                           group_edges_code=edges_code)
@@ -319,8 +357,7 @@ class MainWindow(QMainWindow):
             return f"Python code: values of {node.label}", values_code(node)
         if widget is self.text_tab:
             owner = self._shown_text_owner
-            return ("Python code: ENDF records",
-                    text_code(owner) if owner is not None else None)
+            return ("Python code: text", text_code(owner) if owner is not None else None)
         return f"Python code: {node.label}", access_code(node)
 
     def show_tab_code(self) -> None:
@@ -338,6 +375,10 @@ class MainWindow(QMainWindow):
 
     def plot_as_y(self, node: ArrayNode) -> None:
         self.plot.set_y(node)
+        self.tabs.setCurrentWidget(self.plot)
+
+    def add_to_plot(self, node: ArrayNode) -> None:
+        self.plot.add_y(node)
         self.tabs.setCurrentWidget(self.plot)
 
     def _double_clicked(self, index: QModelIndex) -> None:
@@ -362,6 +403,7 @@ class MainWindow(QMainWindow):
         if isinstance(node, ArrayNode):
             menu.addAction("Plot as X", lambda: self.plot_as_x(node))
             menu.addAction("Plot as Y", lambda: self.plot_as_y(node))
+            menu.addAction("Add to plot", lambda: self.add_to_plot(node))
             menu.addSeparator()
         if self._has_covariance(node):
             menu.addAction("Plot covariance", lambda: self.show_covariance(node))
@@ -375,15 +417,18 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("files", nargs="*", type=Path, help="ENDF, PENDF or GENDF files")
-    parser.add_argument("--gendf", action="store_true", default=None,
-                        help="open the files as GENDF regardless of their suffix")
+    parser.add_argument("files", nargs="*", type=Path, help="ENDF, PENDF, GENDF or ACE files")
+    kinds = parser.add_mutually_exclusive_group()
+    kinds.add_argument("--gendf", action="store_const", const="gendf", dest="kind",
+                       help="open the files as GENDF regardless of their suffix")
+    kinds.add_argument("--ace", action="store_const", const="ace", dest="kind",
+                       help="open the files as ACE files")
     arguments = parser.parse_args()
 
     application = QApplication(sys.argv[:1])
     window = MainWindow()
     for path in arguments.files:
-        window.open_file(path, arguments.gendf)
+        window.open_file(path, arguments.kind)
     window.show()
     return application.exec()
 

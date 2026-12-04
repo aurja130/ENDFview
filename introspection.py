@@ -1,10 +1,11 @@
-"""Qt-free reflection over ENDFtk objects.
+"""Qt-free reflection over ENDFtk and ACEtk objects.
 
 ENDF files do not describe their own layout: the schema lives in the ENDF-6
 manual and ENDFtk encodes it as C++ classes exposed through pybind11. Every
 parsed component exposes its data as read-only properties with docstrings, so
 the full structure of a tape can be discovered at run time without any
-per-MF/MT code. This module turns that into a lazily expanded node tree.
+per-MF/MT code. ACEtk exposes ACE tables the same way. This module turns that
+into a lazily expanded node tree.
 """
 
 from __future__ import annotations
@@ -24,12 +25,15 @@ from typing import Any
 import numpy as np
 
 import ENDFtk
+from ace_indices import ACE_INDEX_RANGES, IndexRange
 from endf_mf_mt import MF_NUMBERS, MT_NUMBERS
 
 PRIMITIVE_TYPES = (bool, int, float, str)
 
-# methods that serialise, copy or navigate rather than expose data
-EXCLUDED_METHODS = frozenset({"to_string", "to_tree", "to_list", "copy", "front"})
+# methods that serialise, copy, write files or navigate rather than expose data; xss(index)
+# reads the raw ACE array that xss_array already shows
+EXCLUDED_METHODS = frozenset({"to_string", "to_tree", "to_list", "to_file", "copy", "front",
+                              "xss"})
 
 # scalar properties that identify an element of a sequence, in display order
 IDENTIFYING_PROPERTIES = (
@@ -38,8 +42,21 @@ IDENTIFYING_PROPERTIES = (
 
 CALLABLE_PARAMETER_TYPES = {"int": int, "float": float, "bool": bool, "str": str}
 
-# arguments whose valid values are listed by a property of the same object
-PARAMETER_CHOICES = {"mt": "secondary_reactions"}  # GENDF/ERRORR MF33 covariance(mt)
+# arguments whose valid values are listed by a property of the same object: the property,
+# and the attribute of each listed item holding the value (None: the items themselves)
+PARAMETER_CHOICES: dict[str, tuple[str, str | None]] = {
+    "mt": ("secondary_reactions", None),     # GENDF/ERRORR MF33 covariance(mt)
+    "zap": ("reaction_products", "ZAP"),     # MF6 and MF26 reaction_product(zap)
+    "reaction": ("reaction_numbers", None),  # ACE reaction number blocks: index(reaction)
+    "type": ("particle_types", None),        # ACE secondary particle types: index(type)
+}
+
+# modules whose methods do not check their index arguments (see ace_indices)
+UNCHECKED_MODULES = ("ACEtk",)
+
+# a method is evaluated for all its arguments when its node is expanded if there are at
+# most this many argument combinations
+AUTOMATIC_CALL_LIMIT = 100
 
 _SIGNATURE = re.compile(r"^(?:\d+\.\s+)?(\w+)\((.*)\)\s*->\s*(.+)$")
 
@@ -88,11 +105,11 @@ def capture_native_output() -> Iterator[NativeOutput]:
 
 
 class EndftkError(Exception):
-    """An ENDFtk call failed; the message is what ENDFtk logged."""
+    """An ENDFtk or ACEtk call failed; the message is what the library logged."""
 
 
 def call_endftk(function: Callable[..., Any], *args: Any) -> tuple[Any, str]:
-    """Call into ENDFtk, returning the result and the log output it produced."""
+    """Call into ENDFtk or ACEtk, returning the result and the log output it produced."""
     failure: Exception | None = None
     result = None
     with capture_native_output() as output:
@@ -117,14 +134,28 @@ class Sequence:
         return hasattr(type(self.view), "__getitem__")
 
 
+def _numeric(items: list[Any]) -> bool:
+    return all(isinstance(item, (int, float)) for item in items)
+
+
 def normalize(value: Any) -> Any:
-    """Convert ENDFtk range types to numpy arrays or a Sequence."""
+    """Convert ENDFtk/ACEtk range types to numpy arrays or a Sequence.
+
+    A sequence of at least two numeric sequences of equal length becomes a 2-D
+    array (e.g. a GENDF covariance matrix).
+    """
     if value is None or isinstance(value, (*PRIMITIVE_TYPES, np.ndarray)):
         return value
     if isinstance(value, (list, tuple)) or hasattr(value, "to_list"):
         items = value.to_list() if hasattr(value, "to_list") else list(value)
-        if all(isinstance(item, (int, float)) for item in items):
+        if _numeric(items):
             return np.asarray(items, dtype=float if not items else None)
+        if len(items) > 1 and all(isinstance(item, (list, tuple)) or hasattr(item, "to_list")
+                                  for item in items):
+            rows = [item.to_list() if hasattr(item, "to_list") else list(item) for item in items]
+            if len(rows[0]) and len({len(row) for row in rows}) == 1 \
+                    and all(_numeric(row) for row in rows):
+                return np.asarray(rows, dtype=float)
         return Sequence(value, items)
     return value
 
@@ -232,15 +263,15 @@ class Node:
     # navigation ------------------------------------------------------------
 
     def expression(self) -> str:
-        """Python expression that reaches this node from ``tape``."""
+        """Python expression that reaches this node from the root (``tape``, ``table``)."""
         assert self.parent is not None
         return self.parent.expression() + self.access
 
-    def tape_node(self) -> TapeNode:
+    def root_node(self) -> RootNode:
         node: Node = self
         while node.parent is not None:
             node = node.parent
-        assert isinstance(node, TapeNode)
+        assert isinstance(node, RootNode)
         return node
 
     def section_node(self) -> SectionNode | None:
@@ -249,14 +280,31 @@ class Node:
             node = node.parent
         return node
 
-    def path_in_section(self) -> str:
-        """Expression relative to the parsed section, e.g. ``reaction_products[0].LAW``."""
-        section = self.section_node()
-        expression = self.expression()
-        if section is None or section is self:
-            return expression
-        prefix = section.expression() + ".parse()"
-        return expression.removeprefix(prefix).lstrip(".")
+    def own_origin(self) -> str:
+        """Short description when this node is a section or an ACE table, else ''."""
+        return ""
+
+    @property
+    def origin(self) -> str:
+        """Where the node comes from, e.g. ``MAT9437 MF3 MT18`` or an ACE ZAID."""
+        node: Node | None = self
+        while node is not None:
+            text = node.own_origin()
+            if text:
+                return text
+            node = node.parent
+        return ""
+
+    def relative_path(self) -> str:
+        """Expression relative to the parsed section or the ACE table holding the node,
+        e.g. ``reaction_products[0].LAW``."""
+        anchor: Node | None = self.parent
+        while anchor is not None and not anchor.own_origin():
+            anchor = anchor.parent
+        if anchor is None:
+            return self.expression()
+        prefix = anchor.expression() + (".parse()" if isinstance(anchor, SectionNode) else "")
+        return self.expression().removeprefix(prefix).lstrip(".")
 
     # children ----------------------------------------------------------------
 
@@ -296,19 +344,40 @@ class ErrorNode(Node):
         return "error"
 
 
-class TapeNode(Node):
-    expandable = True
+class RootNode(Node):
+    """A file opened in ENDFview; ``variable`` is its name in generated code."""
 
-    def __init__(self, path: Path, gendf: bool) -> None:
+    expandable = True
+    variable = "tape"
+
+    def __init__(self, path: Path) -> None:
         super().__init__(None, path.name, "")
         self.path = path
+        self.opener = ""  # Python expression that opens the file
+
+    def expression(self) -> str:
+        return self.variable
+
+    @property
+    def tooltip(self) -> str:
+        return str(self.path)
+
+    def item_names(self, sequence: SequenceNode) -> list[str] | None:
+        """Names for the elements of ``sequence`` (e.g. their MT numbers), if known."""
+        return None
+
+    def extra_children(self, node: ObjectNode) -> list[Node]:
+        """Nodes the library does not provide but that belong below ``node``."""
+        return []
+
+
+class TapeNode(RootNode):
+    def __init__(self, path: Path, gendf: bool) -> None:
+        super().__init__(path)
         self.gendf = gendf
         reader = ENDFtk.tree.GTape if gendf else ENDFtk.tree.Tape
         self.tape, self.messages = call_endftk(reader.from_file, str(path))
         self.opener = f"ENDFtk.tree.{reader.__name__}.from_file({str(path.resolve())!r})"
-
-    def expression(self) -> str:
-        return "tape"
 
     @property
     def summary(self) -> str:
@@ -317,10 +386,6 @@ class TapeNode(Node):
     @property
     def type_name(self) -> str:
         return "GENDF tape" if self.gendf else "ENDF tape"
-
-    @property
-    def tooltip(self) -> str:
-        return str(self.path)
 
     def load_children(self) -> list[Node]:
         materials = list(self.tape.materials)
@@ -430,6 +495,9 @@ class SectionNode(Node):
     def context(self) -> str:
         return f"MAT{self.section.MAT} MF{self.section.MF} MT{self.section.MT}"
 
+    def own_origin(self) -> str:
+        return self.context
+
     def load_children(self) -> list[Node]:
         try:
             self.parsed, self.messages = call_endftk(self.section.parse)
@@ -486,6 +554,30 @@ class ArrayNode(Node):
                 and node.values.size == self.values.size]
 
 
+class MatrixNode(Node):
+    """A 2-D array (e.g. a GENDF covariance or transfer matrix); its rows are children."""
+
+    expandable = True
+
+    def __init__(self, parent: Node, label: str, access: str, values: np.ndarray) -> None:
+        super().__init__(parent, label, access)
+        self.values = values
+
+    @property
+    def summary(self) -> str:
+        rows, columns = self.values.shape
+        return f"{rows} × {columns}  [{self.values.min():.6g} … {self.values.max():.6g}]"
+
+    @property
+    def type_name(self) -> str:
+        rows, columns = self.values.shape
+        return f"{self.values.dtype}[{rows}×{columns}]"
+
+    def load_children(self) -> list[Node]:
+        return [ArrayNode(self, f"[{index}]", f"[{index}]", row)
+                for index, row in enumerate(self.values)]
+
+
 def _identifying_summary(value: Any) -> str:
     cls = type(value)
     parts: list[str] = []
@@ -519,7 +611,13 @@ class ObjectNode(Node):
         return _short_type_name(self.value)
 
     def load_children(self) -> list[Node]:
-        return object_children(self, self.value, "")
+        children = object_children(self, self.value, "")
+        extra = self.root_node().extra_children(self)
+        if extra:  # after the fields, before the methods
+            position = next((row for row, child in enumerate(children)
+                             if isinstance(child, MethodNode)), len(children))
+            children[position:position] = extra
+        return children
 
 
 class SequenceNode(Node):
@@ -544,10 +642,12 @@ class SequenceNode(Node):
         return "sequence"
 
     def load_children(self) -> list[Node]:
+        names = self.root_node().item_names(self) or []
         children: list[Node] = []
         for index, item in enumerate(self.sequence.items):
             access = f"[{index}]" if self.sequence.subscriptable else f".to_list()[{index}]"
-            children.append(make_node(self, f"[{index}]", access, normalize(item)))
+            label = f"[{index}]" + (f"  {names[index]}" if index < len(names) else "")
+            children.append(make_node(self, label, access, normalize(item)))
         return children
 
 
@@ -594,45 +694,76 @@ def parse_signature(doc: str, name: str) -> tuple[list[Parameter], str] | None:
     return None
 
 
+def _method_doc(doc: str) -> str:
+    """A pybind11 method docstring without its signature line."""
+    return "\n".join(doc.strip().splitlines()[1:]).strip()
+
+
+def _qualified_name(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__name__}"
+
+
 class MethodNode(Node):
     """A data accessor that needs arguments (e.g. GENDF ``cross_section``).
 
-    Results of calls are added as children.
+    When the valid values of every argument are known and there are at most
+    ``AUTOMATIC_CALL_LIMIT`` combinations, expanding the node calls the method
+    for all of them. Results of calls are added as children.
     """
 
-    def __init__(self, parent: Node, owner: Any, name: str, prefix: str) -> None:
-        method = getattr(type(owner), name)
-        doc = method.__doc__ or ""
+    def __init__(self, parent: Node, owner: Any, names: tuple[str, ...], prefix: str) -> None:
+        name = names[-1]
+        doc = getattr(type(owner), name).__doc__ or ""
         signature = parse_signature(doc, name)
         self.parameters, self.returns = signature if signature else ([], "?")
-        label = f"{name}({', '.join(parameter.name for parameter in self.parameters)})"
-        super().__init__(parent, label, prefix)
+        arguments = ", ".join(parameter.name for parameter in self.parameters)
+        super().__init__(parent, f"{' · '.join(names)}({arguments})", prefix)
         self.owner = owner
         self.name = name
-        self.names = (name,)
-        self.field_doc = "\n".join(line for line in doc.strip().splitlines()[1:]).strip()
+        self.names = names
+        self.field_doc = _method_doc(doc)
+        self.unchecked = type(owner).__module__.startswith(UNCHECKED_MODULES)
+        self._ranges = ACE_INDEX_RANGES.get(_qualified_name(type(owner)), {})
+        self.call_problem = self._call_problem()
+        self.combinations = (self._enumerate(AUTOMATIC_CALL_LIMIT)
+                             if self.call_problem is None else None)
+        self.children = None if self.combinations else []
 
     @property
     def is_callable(self) -> bool:
-        return all(parameter.python_type is not None for parameter in self.parameters)
+        return self.call_problem is None
 
     @property
     def summary(self) -> str:
+        if self.combinations:
+            count = len(self.combinations)
+            return f"method → {self.returns}, {count} call{'s' if count > 1 else ''}"
         return f"method → {self.returns}"
 
     @property
     def type_name(self) -> str:
         return "method"
 
-    def parameter_choices(self, parameter: str) -> list[Any] | None:
+    # arguments ---------------------------------------------------------------
+
+    def _range_function(self, parameter: str) -> tuple[bool, IndexRange | None]:
+        """(listed, function) for an index argument listed in ace_indices."""
+        for key in (*(f"{name}:{parameter}" for name in self.names), parameter):
+            if key in self._ranges:
+                return True, self._ranges[key]
+        return False, None
+
+    def _choices(self, parameter: str) -> list[Any] | None:
         """Valid values of an argument when the object lists them (e.g. secondary MTs)."""
         source = PARAMETER_CHOICES.get(parameter)
-        if source is None or not isinstance(getattr(type(self.owner), source, None), property):
+        if source is None or not isinstance(getattr(type(self.owner), source[0], None), property):
             return None
-        return list(getattr(self.owner, source).to_list())
+        listed = getattr(self.owner, source[0])
+        items = listed.to_list() if hasattr(listed, "to_list") else list(listed)
+        return [getattr(item, source[1]) if source[1] else item for item in items]
 
-    def parameter_limit(self, parameter: str) -> int | None:
-        """Exclusive upper bound for an index argument, from ``number_<name>s``."""
+    def _limit(self, parameter: str) -> int | None:
+        """Exclusive upper bound for a 0-based index argument, from ``number_<name>s``."""
         for candidate in (f"number_{parameter}s", f"number_{parameter}es", f"number_{parameter}"):
             if isinstance(getattr(type(self.owner), candidate, None), property):
                 value = getattr(self.owner, candidate)
@@ -640,11 +771,85 @@ class MethodNode(Node):
                     return value
         return None
 
+    def argument_values(self, position: int, previous: tuple[Any, ...]) -> range | list[Any] | None:
+        """Valid values of argument ``position`` after the arguments ``previous``; None: unknown."""
+        parameter = self.parameters[position].name
+        listed, function = self._range_function(parameter)
+        if listed:
+            if function is None:
+                return None
+            try:
+                return function(self.owner, previous)
+            except AttributeError:  # the count property is missing in this ACEtk version
+                return None
+        choices = self._choices(parameter)
+        if choices is not None:
+            return choices
+        if not self.unchecked:
+            limit = self._limit(parameter)
+            if limit is not None:
+                return range(limit)
+        return None
+
+    def _call_problem(self) -> str | None:
+        if any(parameter.python_type is None for parameter in self.parameters):
+            return "Arguments of this type cannot be entered here."
+        previous: tuple[Any, ...] = ()
+        for position in range(len(self.parameters)):
+            values = self.argument_values(position, previous)
+            if values is None:
+                if not self.unchecked:
+                    return None  # ENDFtk reports invalid arguments itself
+                return ("ACEtk does not check this index and its valid range is not known, so "
+                        "calling the method could crash ENDFview. The same data is usually "
+                        "available as a property of this item.")
+            if len(values) == 0:
+                return "There are no valid arguments for this method in this item."
+            previous += (values[0],)
+        return None
+
+    def _enumerate(self, limit: int) -> list[tuple[Any, ...]] | None:
+        """Every valid argument combination; None if unknown or more than ``limit``."""
+        combinations: list[tuple[Any, ...]] = [()]
+        for position in range(len(self.parameters)):
+            extended: list[tuple[Any, ...]] = []
+            for previous in combinations:
+                values = self.argument_values(position, previous)
+                if values is None:
+                    return None
+                extended.extend(previous + (value,) for value in values)
+                if len(extended) > limit:
+                    return None
+            combinations = extended
+        return combinations
+
+    def argument_problem(self, arguments: tuple[Any, ...]) -> str | None:
+        """Why ``arguments`` cannot be passed, or None."""
+        if self.call_problem is not None:
+            return self.call_problem
+        for position, argument in enumerate(arguments):
+            values = self.argument_values(position, arguments[:position])
+            if values is None:
+                if self.unchecked:
+                    return f"The valid range of {self.parameters[position].name} is not known."
+                continue
+            if argument not in values:
+                return (f"{self.parameters[position].name}={argument!r} is not valid here; "
+                        f"valid values: {describe_values(values)}")
+        return None
+
+    # calls -------------------------------------------------------------------
+
+    def call_label(self, arguments: tuple[Any, ...]) -> str:
+        return f"{self.name}({', '.join(repr(argument) for argument in arguments)})"
+
     def call(self, arguments: tuple[Any, ...]) -> Node:
         """Call the method; the returned node is not yet attached as a child."""
-        argument_text = ", ".join(repr(argument) for argument in arguments)
-        access = f".{self.name}({argument_text})"
-        label = f"{self.name}({argument_text})"
+        label = self.call_label(arguments)
+        access = f".{label}"
+        problem = self.argument_problem(arguments)
+        if problem is not None:
+            return ErrorNode(self, label, access, problem)
         try:
             value, messages = call_endftk(getattr(self.owner, self.name), *arguments)
         except EndftkError as error:
@@ -653,10 +858,23 @@ class MethodNode(Node):
         node.messages = messages
         return node
 
+    def load_children(self) -> list[Node]:
+        return [self.call(arguments) for arguments in self.combinations or []]
+
+
+def describe_values(values: range | list[Any]) -> str:
+    """Short text for a set of argument values: ``1 … 44`` or ``1, 2, 18``."""
+    if isinstance(values, range):
+        return f"{values.start} … {values.stop - 1}" if len(values) else "none"
+    shown = ", ".join(repr(value) for value in values[:12])
+    return shown + (", …" if len(values) > 12 else "") if values else "none"
+
 
 def make_node(parent: Node, label: str, access: str, value: Any) -> Node:
     """Create the node matching a normalised value."""
     if isinstance(value, np.ndarray):
+        if value.ndim == 2:
+            return MatrixNode(parent, label, access, value)
         return ArrayNode(parent, label, access, value)
     if isinstance(value, Sequence):
         return SequenceNode(parent, label, access, value)
@@ -668,9 +886,26 @@ def make_node(parent: Node, label: str, access: str, value: Any) -> Node:
 def _rank(node: Node) -> int:
     if isinstance(node, (ScalarNode, ErrorNode)):
         return 0
-    if isinstance(node, ArrayNode):
+    if isinstance(node, (ArrayNode, MatrixNode)):
         return 1
     return 2
+
+
+def _merge_method_aliases(cls: type, names: list[str]) -> list[tuple[str, ...]]:
+    """Merge methods that are one accessor under two names (ANDH and
+    secondary_particle_angular_distribution_block), as for properties."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for name in names:
+        doc = getattr(cls, name).__doc__ or ""
+        signature = parse_signature(doc, name)
+        groups.setdefault((_method_doc(doc), repr(signature)), []).append(name)
+    merged: list[tuple[str, ...]] = []
+    for group in groups.values():
+        if len(group) == 2 and sum(_is_symbol(name) for name in group) == 1:
+            merged.append(tuple(sorted(group, key=lambda name: not _is_symbol(name))))
+        else:
+            merged.extend((name,) for name in group)
+    return sorted(merged, key=lambda names: names[-1].lower())
 
 
 def object_children(parent: Node, value: Any, prefix: str) -> list[Node]:
@@ -704,5 +939,6 @@ def object_children(parent: Node, value: Any, prefix: str) -> list[Node]:
         node.field_doc = field.doc
         nodes.append(node)
     nodes.sort(key=lambda node: (_rank(node), node.label.lower()))
-    nodes.extend(MethodNode(parent, value, name, prefix) for name in methods)
+    nodes.extend(MethodNode(parent, value, names, prefix)
+                 for names in _merge_method_aliases(cls, methods))
     return nodes

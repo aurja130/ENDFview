@@ -1,4 +1,5 @@
-# ENDFtk is also required; it is not on PyPI, build it from https://github.com/njoy/ENDFtk
+# ENDFtk is also required, and ACEtk for ACE files; they are not on PyPI, build them from
+# https://github.com/njoy/ENDFtk and https://github.com/njoy/ACEtk
 pyside6
 matplotlib
 numpy

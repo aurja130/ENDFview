@@ -19,8 +19,8 @@ source_suffix = {".md": "markdown"}
 exclude_patterns = ["_build"]
 
 # stand-ins for heavy or compiled dependencies, so the API reference builds
-# without ENDFtk or a GUI stack
-autodoc_mock_imports = ["ENDFtk", "PySide6", "matplotlib"]
+# without ENDFtk, ACEtk or a GUI stack
+autodoc_mock_imports = ["ENDFtk", "ACEtk", "PySide6", "matplotlib"]
 autodoc_member_order = "bysource"
 autodoc_typehints = "description"
 
